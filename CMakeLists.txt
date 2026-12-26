@@ -121,7 +121,7 @@ else()
     # Keep standalone builds on the released API used for this version.
     FetchContent_Declare(libxsql
         GIT_REPOSITORY https://github.com/0xeb/libxsql.git
-        GIT_TAG        v1.0.25
+        GIT_TAG        v1.0.28
         GIT_SHALLOW    TRUE
     )
     FetchContent_MakeAvailable(libxsql)
@@ -158,8 +158,8 @@ if(BNSQL_WITH_MCP)
         include(FetchContent)
         FetchContent_Declare(fastmcpp
             GIT_REPOSITORY https://github.com/0xeb/fastmcpp.git
-            GIT_TAG        main
-            GIT_SHALLOW    TRUE
+            # Pinned to a reviewed fastmcpp commit. A SHA cannot be shallow-cloned.
+            GIT_TAG        29144985f51f41247584efe0c9cd2064de01b6fa
         )
         FetchContent_MakeAvailable(fastmcpp)
     endif()
@@ -218,7 +218,7 @@ add_library(bnsql STATIC
     src/lib/src/types_patches.cpp
     # scalar / search UDFs
     src/lib/src/functions.cpp
-    src/lib/src/bnsql_python_exec.cpp   # BN-Python exec engine (bnsql_python + ui-context)
+    src/lib/src/bnsql_python_exec.cpp   # BN-Python exec engine (bnsql_python + UI context capture)
     src/lib/src/search_bytes.cpp
     src/lib/src/true_believers.cpp   # vendored true_believers decoder
 )

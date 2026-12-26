@@ -6,7 +6,7 @@ Structurally aligned with idasql's own agent guide where the underlying
 analysis concepts overlap, with BN-specific deltas (HLIL/MLIL surfaces,
 explicit-save model, no Hex-Rays, no IDAPython).
 
-Current target: bnsql v0.0.14+ (explicit-save model, type intelligence,
+Current target: bnsql v0.0.15+ (explicit-save model, type intelligence,
 patches, binary search, callers/callees views).
 
 ---
@@ -1082,7 +1082,7 @@ Availability:
   `available:false` envelope (`capture.source:"cli"`) — never NULL, never throws.
 
 When `available` is false, do **not** invent a "current" address — orient with
-`SELECT * FROM binary;` / `entries` / `segments` instead. See the `ui-context`
+`SELECT * FROM binary;` / `entries` / `segments` instead. See the `look`
 skill for the full response pattern.
 
 ---

@@ -125,18 +125,11 @@ inline bool save_binary_view_on_current_thread(
     std::string created_path;
     bool created_database_this_call = false;
     if (!file->IsBackedByDatabase()) {
-        std::string filename = current_database_path();
-        if (filename.empty()) {
+        created_path = current_database_path();
+        if (created_path.empty()) {
             set_error("Cannot save: BinaryView has no associated filename");
             return false;
         }
-
-        created_path = filename;
-        if (created_path.empty()) {
-            set_error("Cannot save: failed to derive .bndb path");
-            return false;
-        }
-
         if (!db_view->CreateDatabase(created_path)) {
             set_error("Failed to create database: " + created_path);
             return false;
@@ -145,8 +138,11 @@ inline bool save_binary_view_on_current_thread(
     }
 
     if (!db_view->SaveAutoSnapshot()) {
-        // Some BN runtime/config combinations do not expose autosnapshot writes
-        // reliably. Fall back to full DB save on the actively opened path.
+        // Fall back to a full database write on the open path through the
+        // analysed view, the write bnsql relied on before the Raw view: headless,
+        // the analysed view's snapshot never succeeds and its CreateDatabase
+        // does. A failed CreateDatabase through the Raw view leaves the file no
+        // longer backed by its database, so it is not the fallback.
         std::string save_path;
         if (file->IsBackedByDatabase() && !created_database_this_call) {
             save_path = file->GetFilename();
@@ -159,8 +155,7 @@ inline bool save_binary_view_on_current_thread(
             set_error("SaveAutoSnapshot failed and no database path is available");
             return false;
         }
-
-        if (!db_view->CreateDatabase(save_path)) {
+        if (!bv->CreateDatabase(save_path)) {
             set_error("SaveAutoSnapshot failed for: " + save_path + " (CreateDatabase fallback failed)");
             return false;
         }

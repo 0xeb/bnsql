@@ -4,7 +4,7 @@
 // bnsql_python_exec.hpp - run Binary Ninja Python from bnsql (shared engine).
 //
 // Backs the bnsql_python()/bnsql_python_file() SQL functions AND the plugin's
-// ui-context capture, so both share one ScriptingProvider/ScriptingInstance/
+// UI context capture, so both share one ScriptingProvider/ScriptingInstance/
 // ScriptingOutputListener path. Mirrors idasql's idapython_exec (ExecutionResult
 // + sandbox-namespace wrapping), with a Binary Ninja scripting backend instead of
 // IDA's extlang_t.

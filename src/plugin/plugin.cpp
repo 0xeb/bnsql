@@ -44,6 +44,14 @@ using namespace BinaryNinja;
 // capture into the shared library's get_ui_context_json() provider slot.
 namespace bnsql { void install_ui_context_capture(); }
 
+// A QueryEngine installs its view as the process-wide query context while it
+// lives (core::set_context), and runtime settings and the timeout stack are
+// process-wide too. So every engine in the plugin runs one at a time: Run SQL
+// Query, Show Tables and the statements of every HTTP server. Taken only off the
+// GUI thread: an HTTP statement can wait on the GUI thread (UI-context capture)
+// while holding it.
+static std::mutex g_query_mutex;
+
 // ============================================================================
 // Plugin Commands
 // ============================================================================
@@ -58,6 +66,7 @@ static void RunSQLQuery(BinaryView* bv) {
     // capture can marshal to the main thread without a cyclic wait.
     Ref<BinaryView> view = bv;
     WorkerEnqueue([view, query]() {
+        std::lock_guard<std::mutex> query_lock(g_query_mutex);
         bnsql::QueryEngine qe(view);
         auto result = qe.query(query);
         const bool success = result.success;
@@ -89,12 +98,26 @@ static void RunSQLQuery(BinaryView* bv) {
 }
 
 static void ShowTables(BinaryView* bv) {
-    bnsql::QueryEngine qe(bv);
-    auto result = qe.query("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name");
-    if (!result.success) { LogError("Error: %s", result.error.c_str()); return; }
-    std::string tables = "Available tables:\n\n";
-    for (const auto& row : result) tables += "  " + row[0] + "\n";
-    ShowMessageBox("BNSQL Tables", tables.c_str(), OKButtonSet, InformationIcon);
+    // On a worker, like Run SQL Query: building an engine takes g_query_mutex.
+    Ref<BinaryView> view = bv;
+    WorkerEnqueue([view]() {
+        std::string tables;
+        {
+            std::lock_guard<std::mutex> query_lock(g_query_mutex);
+            bnsql::QueryEngine qe(view);
+            auto result = qe.query(
+                "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name");
+            if (!result.success) {
+                LogError("Error: %s", result.error.c_str());
+                return;
+            }
+            tables = "Available tables:\n\n";
+            for (const auto& row : result) tables += "  " + row[0] + "\n";
+        }
+        ExecuteOnMainThread([tables]() {
+            ShowMessageBox("BNSQL Tables", tables.c_str(), OKButtonSet, InformationIcon);
+        });
+    }, "BNSQL show tables");
 }
 
 // ============================================================================
@@ -102,9 +125,11 @@ static void ShowTables(BinaryView* bv) {
 // ============================================================================
 
 #ifdef BNSQL_HAS_HTTP
-// One HTTP server per BinaryView. A server is bound to the view it was started
-// from (the active tab at "Start HTTP Server..."), so several open files can be
-// served at the same time, each on its own port.
+// One HTTP server per open file, so several files can be served at the same
+// time, each on its own port. The key is the file (FileMetadata), not the
+// BinaryView a tab hands out: a tab showing Raw hands out the Raw view, another
+// object of the same file. A server always serves the file's analysis view and
+// stops when the file's tab is closed.
 struct HttpServerEntry {
     std::shared_ptr<xsql::thinclient::http_query_server> server;
     Ref<BinaryView> view;
@@ -114,15 +139,8 @@ struct HttpServerEntry {
     bool auth = false;     // whether bearer token is required
     bool stopping = false;
 };
-static std::map<BNBinaryView*, HttpServerEntry> g_http_servers;
+static std::map<BNFileMetadata*, HttpServerEntry> g_http_servers;
 static std::mutex g_http_server_mutex;
-// Requests are serialized per server (serialize_requests), but with several
-// servers, statements for different views could run concurrently. Runtime
-// settings and the timeout stack are process-wide, so serialize statement
-// execution across all servers -- the same guarantee the single server gave.
-// Only taken on HTTP worker threads, never on the GUI thread: an executor can
-// wait on the GUI thread (UI-context capture) while holding it.
-static std::mutex g_http_exec_mutex;
 
 static std::string ViewLabel(BinaryView* bv) {
     if (!bv) return "<no view>";
@@ -131,16 +149,126 @@ static std::string ViewLabel(BinaryView* bv) {
     return name.empty() ? "<unnamed view>" : name;
 }
 
+static BNFileMetadata* FileKey(BinaryView* bv) {
+    Ref<FileMetadata> file = bv ? bv->GetFile() : nullptr;
+    return file ? file->GetObject() : nullptr;
+}
+
+// The view a server serves: the file's analysis view (PE, ELF, Mach-O, ...).
+// The Raw view has no functions, so a server started from a tab showing Raw
+// would answer every funcs query with nothing.
+static Ref<BinaryView> AnalysisView(BinaryView* bv) {
+    if (!bv || bv->GetTypeName() != "Raw") return bv;
+    Ref<FileMetadata> file = bv->GetFile();
+    if (!file) return bv;
+    for (const auto& type : file->GetExistingViews()) {
+        if (type == "Raw") continue;
+        if (Ref<BinaryView> view = file->GetViewOfType(type)) return view;
+    }
+    return bv;
+}
+
+// Closing a file's last tab closes the file, but a view the server references
+// stays alive and keeps answering queries. A closed file lists no views.
+static bool FileClosed(const Ref<BinaryView>& view) {
+    Ref<FileMetadata> file = view ? view->GetFile() : nullptr;
+    return !file || file->GetExistingViews().empty();
+}
+
+// Stops `server` on a worker thread and drops its entry. stop() joins the HTTP
+// handlers, and a handler running a UI-context capture waits on the GUI thread,
+// so it must never run there. The caller has marked the entry stopping.
+static void DrainHTTPServer(BNFileMetadata* key,
+                            std::shared_ptr<xsql::thinclient::http_query_server> server,
+                            int port, std::string reason) {
+    WorkerEnqueue([key, server, port, reason]() {
+        server->stop();
+        {
+            std::lock_guard<std::mutex> lock(g_http_server_mutex);
+            auto it = g_http_servers.find(key);
+            if (it != g_http_servers.end() && it->second.server == server)
+                g_http_servers.erase(it);
+        }
+        LogInfo("[bnsql] HTTP server on port %d stopped: %s", port, reason.c_str());
+    }, "BNSQL HTTP server stop");
+}
+
 // Drop entries whose server is no longer running (e.g. stopped remotely via
-// POST /shutdown). Caller holds g_http_server_mutex.
+// POST /shutdown), and stop servers whose file was closed (the close watch
+// below normally does that at once). Caller holds g_http_server_mutex.
 static void PruneStoppedHTTPServers() {
     for (auto it = g_http_servers.begin(); it != g_http_servers.end();) {
-        const HttpServerEntry& e = it->second;
-        if (!e.stopping && (!e.server || !e.server->is_running()))
+        HttpServerEntry& e = it->second;
+        if (!e.stopping && (!e.server || !e.server->is_running())) {
             it = g_http_servers.erase(it);
-        else
-            ++it;
+            continue;
+        }
+        if (!e.stopping && FileClosed(e.view)) {
+            e.stopping = true;
+            DrainHTTPServer(it->first, e.server, e.port, "its file was closed");
+        }
+        ++it;
     }
+}
+
+// Close watch. The core API has no "file closed" event; the UI layer's
+// UIContextNotification.OnAfterCloseFile does, and this plugin does not link the
+// Qt UI library, so Binary Ninja's Python registers the notification and calls
+// back with the closed file's BNFileMetadata*. The callback runs on the GUI
+// thread and only schedules work: the GUI thread must not wait on
+// g_http_server_mutex (a modal prompt in Start HTTP Server can hold it).
+static void HttpFileClosed(void* file) {
+    BNFileMetadata* key = static_cast<BNFileMetadata*>(file);
+    WorkerEnqueue([key]() {
+        std::lock_guard<std::mutex> lock(g_http_server_mutex);
+        auto it = g_http_servers.find(key);
+        if (it == g_http_servers.end() || it->second.stopping) return;
+        it->second.stopping = true;
+        DrainHTTPServer(key, it->second.server, it->second.port, "its tab was closed");
+    }, "BNSQL HTTP server close");
+}
+
+static const char* const k_close_watch_py = R"PY(
+import ctypes
+import binaryninja
+from binaryninjaui import UIContext, UIContextNotification
+
+def _bnsql_install_close_watch(address):
+    global _bnsql_close_watch
+    if '_bnsql_close_watch' in globals():
+        return
+    callback = ctypes.CFUNCTYPE(None, ctypes.c_void_p)(address)
+
+    class _CloseWatch(UIContextNotification):
+        def OnAfterCloseFile(self, context, file, frame):
+            metadata = file.getMetadata() if file is not None else None
+            if metadata is not None:
+                callback(ctypes.cast(metadata.handle, ctypes.c_void_p).value)
+
+    _bnsql_close_watch = _CloseWatch()
+    binaryninja.execute_on_main_thread(
+        lambda: UIContext.registerNotification(_bnsql_close_watch))
+)PY";
+
+// Installs the close watch once, when the first server starts. Without Python
+// the fallback is PruneStoppedHTTPServers and the executor's FileClosed check.
+static void EnsureCloseWatch() {
+    static std::once_flag once;
+    std::call_once(once, []() {
+        WorkerEnqueue([]() {
+            if (!bnsql::python::provider_available()) {
+                LogWarn("[bnsql] Python unavailable: an HTTP server stops when its file "
+                        "is closed only at the next query or BNSQL command");
+                return;
+            }
+            const auto address = reinterpret_cast<std::uintptr_t>(&HttpFileClosed);
+            const std::string code = std::string(k_close_watch_py) +
+                "_bnsql_install_close_watch(" + std::to_string(address) + ")\n";
+            auto r = bnsql::python::execute_snippet(code, "bnsql_close_watch");
+            if (!r.success)
+                LogWarn("[bnsql] HTTP close watch not installed: %s", r.error.c_str());
+        }, "BNSQL HTTP close watch");
+    });
 }
 
 // Caller holds g_http_server_mutex.
@@ -191,7 +319,12 @@ static std::shared_ptr<xsql::thinclient::http_query_server> CreateHTTPServer(
             out.error = "No binary loaded";
             return;
         }
-        std::lock_guard<std::mutex> exec_lock(g_http_exec_mutex);
+        if (FileClosed(view)) {
+            out.success = false;
+            out.error = "The file was closed in Binary Ninja; this server is stopping";
+            return;
+        }
+        std::lock_guard<std::mutex> query_lock(g_query_mutex);
         bnsql::QueryEngine qe(view);
         auto r = qe.query(stmt);
         out.columns = std::move(r.columns);
@@ -205,7 +338,7 @@ static std::shared_ptr<xsql::thinclient::http_query_server> CreateHTTPServer(
     // function count once before starting so status_fn never touches the engine
     // on a worker thread. Read it straight from the view (same source as the
     // funcs table): other servers may be executing queries, and the GUI thread
-    // must not wait on g_http_exec_mutex.
+    // must not wait on g_query_mutex.
     cfg.status_fn = [func_count]() { return bnsql::status_extra_json(func_count); };
     cfg.status_requires_auth = true;
     // GET /settings is auth-gated like the CLI servers' (thinclient extra routes
@@ -256,8 +389,9 @@ static std::shared_ptr<xsql::thinclient::http_query_server> StartHTTPServerAutoP
             const std::string base_url = "http://"
                 + xsql::thinclient::format_connect_url_host(bind_address) + ":"
                 + std::to_string(actual_port);
-            g_http_servers[view->GetObject()] = HttpServerEntry{
+            g_http_servers[FileKey(view)] = HttpServerEntry{
                 server, view, ViewLabel(view), base_url, actual_port, !auth_token.empty(), false};
+            EnsureCloseWatch();
             return server;
         }
     }
@@ -268,7 +402,7 @@ static void StartHTTPServer(BinaryView* bv) {
     if (!bv) return;
     std::lock_guard<std::mutex> lock(g_http_server_mutex);
     PruneStoppedHTTPServers();
-    auto existing = g_http_servers.find(bv->GetObject());
+    auto existing = g_http_servers.find(FileKey(bv));
     if (existing != g_http_servers.end()) {
         std::string msg = existing->second.stopping
             ? std::string("HTTP server for this view is still stopping")
@@ -331,7 +465,7 @@ static void StartHTTPServer(BinaryView* bv) {
         }
     }
 
-    Ref<BinaryView> server_view = bv;
+    Ref<BinaryView> server_view = AnalysisView(bv);
     const std::string label = ViewLabel(bv);
     std::shared_ptr<xsql::thinclient::http_query_server> server;
     if (port < 0) {
@@ -361,8 +495,9 @@ static void StartHTTPServer(BinaryView* bv) {
         const std::string base_url = "http://"
             + xsql::thinclient::format_connect_url_host(bind_address) + ":"
             + std::to_string(actual_port);
-        g_http_servers[bv->GetObject()] = HttpServerEntry{
+        g_http_servers[FileKey(bv)] = HttpServerEntry{
             server, server_view, label, base_url, actual_port, !auth_token.empty(), false};
+        EnsureCloseWatch();
     }
 
     const int actual_port = server->port();
@@ -473,14 +608,15 @@ static void StartHTTPServersForAllTabs(BinaryView*) {
             std::lock_guard<std::mutex> lock(g_http_server_mutex);
             PruneStoppedHTTPServers();
             for (const auto& view : views) {
-                auto it = g_http_servers.find(view->GetObject());
+                auto it = g_http_servers.find(FileKey(view));
                 if (it != g_http_servers.end()) {
                     existing += "  port " + std::to_string(it->second.port) +
                                 (it->second.stopping ? " (stopping)" : "") + "  " +
                                 it->second.label + "\n";
                     continue;
                 }
-                if (auto server = StartHTTPServerAutoPort(view, "127.0.0.1", std::string())) {
+                if (auto server = StartHTTPServerAutoPort(AnalysisView(view), "127.0.0.1",
+                                                          std::string())) {
                     ++started_count;
                     started += "  port " + std::to_string(server->port()) + "  " +
                                ViewLabel(view) + "\n";
@@ -506,12 +642,12 @@ static void StartHTTPServersForAllTabs(BinaryView*) {
     }, "BNSQL start servers for all tabs");
 }
 
-// Stops the server bound to the current view; servers for other views keep running.
+// Stops the current file's server; servers for other files keep running.
 static void StopHTTPServer(BinaryView* bv) {
     if (!bv) return;
     std::shared_ptr<xsql::thinclient::http_query_server> server;
     int port = 0;
-    BNBinaryView* key = bv->GetObject();
+    BNFileMetadata* key = FileKey(bv);
     {
         std::lock_guard<std::mutex> lock(g_http_server_mutex);
         PruneStoppedHTTPServers();
@@ -565,7 +701,7 @@ static void HTTPServerStatus(BinaryView* bv) {
     PruneStoppedHTTPServers();
     std::string msg;
     if (!g_http_servers.empty()) {
-        auto it = bv ? g_http_servers.find(bv->GetObject()) : g_http_servers.end();
+        auto it = bv ? g_http_servers.find(FileKey(bv)) : g_http_servers.end();
         msg = "HTTP servers (" + std::to_string(g_http_servers.size()) + "):\n" +
               DescribeHTTPServers();
         if (it != g_http_servers.end() && !it->second.stopping) {

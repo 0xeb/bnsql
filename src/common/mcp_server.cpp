@@ -82,18 +82,14 @@ int MCPServer::start(int port, QueryCallback query_cb,
         {"required", Json::array({"query"})}
     };
 
-    Json query_output_schema = {
-        {"type", "object"},
-        {"properties", {
-            {"result", {{"type", "string"}}},
-            {"success", {{"type", "boolean"}}}
-        }}
-    };
-
+    // No outputSchema: the tool returns text content, not structuredContent.
+    // Declaring an outputSchema without returning structuredContent violates the
+    // MCP spec, and clients that enforce it (the official Python SDK, Copilot
+    // CLI) reject every call.
     fastmcpp::tools::Tool sql_query_tool{
         "sql_query",
         query_input_schema,
-        query_output_schema,
+        Json(),
         [this](const Json& args) -> Json {
             std::string query = args.value("query", "");
             if (query.empty()) {
@@ -112,10 +108,6 @@ int MCPServer::start(int port, QueryCallback query_cb,
                 {"content", Json::array({
                     Json{{"type", "text"}, {"text", result.payload}}
                 })},
-                {"structuredContent", Json{
-                    {"result", result.payload},
-                    {"success", result.success}
-                }},
                 {"isError", !result.success}
             };
         }
@@ -144,13 +136,18 @@ int MCPServer::start(int port, QueryCallback query_cb,
         "/messages"
     );
 
+    // Admit queued tool calls before the SSE accept loop can answer a client:
+    // otherwise a fast client that connects on /sse and sends tools/call right
+    // after bind can observe running_ == false and get "MCP server is not running".
+    port_ = port;
+    running_.store(true);
+
     if (!impl_->server->start()) {
+        running_.store(false);
+        port_ = 0;
         impl_.reset();
         return -1;
     }
-
-    port_ = port;
-    running_.store(true);
 
     return port_;
 }

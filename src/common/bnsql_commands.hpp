@@ -9,9 +9,21 @@
 #include <functional>
 #include <string>
 
-#include <xsql/thinclient/clipboard.hpp>
+#include <xsql/thinclient/url_host.hpp>
 
 namespace bnsql {
+
+/**
+ * The paste-ready line bnsql copies when its REPL HTTP server starts, for
+ * whoever receives it (usually an AI agent):
+ *   bnsql HTTP server at http://<host>:<port> (GET /help first)
+ * GET /help is public and documents everything else. The REPL server is
+ * loopback-only and never token-authenticated, so no token is named.
+ */
+inline std::string http_connection_line(const std::string& host, int port) {
+    return "bnsql HTTP server at http://" + xsql::thinclient::format_connect_url_host(host) +
+           ":" + std::to_string(port) + " (GET /help first)";
+}
 
 /**
  * Command handler result
@@ -129,17 +141,9 @@ inline CommandResult handle_command(
         }
         else if (subargs == "start") {
             if (callbacks.http_start) {
+                // The start callback copies the connection line itself, from
+                // the real bound port (also when the server already runs).
                 output = callbacks.http_start();
-                std::string host;
-                int actual_port = 0;
-                if (xsql::thinclient::extract_http_start_endpoint(output, host, actual_port)) {
-                    // The REPL server is loopback-only and never authenticated
-                    // (http_start takes no token), so no Authorization header.
-                    const std::string clipboard_text =
-                        xsql::thinclient::build_http_clipboard_payload(
-                            "bnsql", host, actual_port, "SELECT * FROM binary", "");
-                    (void)xsql::thinclient::try_copy_text_to_clipboard_windows(clipboard_text);
-                }
             } else {
                 output = "HTTP server not available";
             }

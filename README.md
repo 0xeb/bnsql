@@ -339,12 +339,15 @@ Open a binary, then use the **`BNSQL`** menu:
 - **Start HTTP Server…** / **Stop HTTP Server** / **HTTP Server Status** —
   serve the REST API (default port 8080) against the binary open in your GUI session, then
   query it exactly like the CLI's [`--http` mode](#http-rest-server-recommended).
-  Each server is bound to the tab it was started from, so with several files open you can
-  start one server per tab on different ports. Leave the port empty to take the first free
-  port from 8080, or use **Start HTTP Servers for All Tabs** to serve every open tab on
-  loopback in one step (free ports picked automatically, tabs already served are skipped).
-  **Stop** acts on the current tab's server; **Status** lists every running server with its
-  port and file.
+  Each server is bound to the file open in the tab it was started from (its analysis view,
+  even when the tab shows Raw), so with several files open you can start one server per
+  file on different ports. Leave the port empty to take the first free port from 8080, or
+  use **Start HTTP Servers for All Tabs** to serve every open file on loopback in one step
+  (free ports picked automatically, files already served are skipped). **Stop** acts on the
+  current file's server; **Status** lists every running server with its port and file.
+  Closing a file's tab stops its server. The servers share one set of runtime settings and
+  run one statement at a time between them: a long query on one file delays the others,
+  and a setting changed through any server applies to all of them.
 
 The plugin is GUI-only. For headless or scripted use, run the **CLI** (`bnsql <file> …`)
 instead — it does not need the plugin (the plugin detects a headless host and skips itself,

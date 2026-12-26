@@ -40,6 +40,7 @@
 
 #ifdef BNSQL_HAS_HTTP
 #include <xsql/thinclient/http_query_server.hpp>
+#include <xsql/thinclient/clipboard.hpp>
 #include "bnsql_http_routes.hpp"
 #endif
 
@@ -199,6 +200,9 @@ make_status_fn(bnsql::QueryEngine& qe) {
 static void setup_http_callbacks(bnsql::CommandCallbacks& callbacks, bnsql::QueryEngine& qe) {
     callbacks.http_start = [&qe]() -> std::string {
         if (g_repl_http_server && g_repl_http_server->is_running()) {
+            // A start the user asked for still copies the connection line.
+            (void)xsql::thinclient::try_copy_text_to_clipboard_windows(
+                bnsql::http_connection_line("127.0.0.1", g_repl_http_server->port()));
             return "HTTP server already running on port " + std::to_string(g_repl_http_server->port());
         }
 
@@ -233,6 +237,9 @@ static void setup_http_callbacks(bnsql::CommandCallbacks& callbacks, bnsql::Quer
             g_repl_http_server.reset();
             return "Failed to start HTTP server";
         }
+        // Copy the paste-ready connection line, from the real bound port.
+        (void)xsql::thinclient::try_copy_text_to_clipboard_windows(
+            bnsql::http_connection_line(cfg.bind_address, port));
         return "HTTP server started on port " + std::to_string(port) + "\n"
                "  curl http://127.0.0.1:" + std::to_string(port) + "/help\n"
                "  curl -X POST http://127.0.0.1:" + std::to_string(port) + "/query --data-binary \"SELECT name FROM funcs LIMIT 5\"";
